@@ -5,13 +5,12 @@
 //  2. Large surfaces (chat pane, sidebar, header, the area around the composer) are made
 //     transparent so the image shows through. This includes backdrop blurs, gradients and
 //     ::before/::after pseudo-elements. Divider borders and lines are faded out.
+//     Elements are tagged with data-aibg* attributes and styled by an injected stylesheet.
 //  3. The message composer becomes "frosted glass" so text scrolling behind it stays out of the way.
 //  Message bubbles, code blocks, menus and dialogs keep their own backgrounds.
 
 const LAYER_ID = "ai-bg-extension-layer";
 const STYLE_ID = "ai-bg-extension-style";
-const MARK = "aibg";            // data-aibg: stores the original inline values so they can be restored
-const PSEUDO = "aibgPseudo";    // data-aibg-pseudo: clears the background of ::before/::after
 
 const SITE_KEYS = {
   "claude.ai": "claude",
@@ -31,8 +30,6 @@ const DEFAULTS = {
   sites: { claude: true, chatgpt: true, gemini: true },
 };
 
-// Inline properties we override (and restore when disabled)
-const PROPS = ["background-color", "background-image", "backdrop-filter", "-webkit-backdrop-filter", "border-color", "box-shadow"];
 const FAINT_BORDER = "rgba(128,128,128,0.06)";
 
 let settings = { ...DEFAULTS };
@@ -95,26 +92,24 @@ function getImageUrl() {
   return blobUrl;
 }
 
-// ---------- Saving / restoring inline styles ----------
+// ---------- Marking elements ----------
+// Elements are only tagged with data-aibg* attributes; the overrides themselves live in the
+// injected stylesheet. The sites rewrite an element's `style` attribute whenever they re-render
+// it (e.g. Claude's sidebar on every click), which used to wipe inline overrides and make the
+// default background flash back until the next rescan. Data attributes survive those rewrites.
 
-function remember(el) {
-  if (el.dataset[MARK] !== undefined) return;
-  el.dataset[MARK] = JSON.stringify(PROPS.map((p) => [el.style.getPropertyValue(p), el.style.getPropertyPriority(p)]));
+const MARKS = ["aibg", "aibgGrad", "aibgBorder", "aibgShadow", "aibgGlass", "aibgPseudo"];
+const toAttr = (key) => "data-" + key.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+
+function tag(el, key) {
+  if (el.dataset[key] === undefined) el.dataset[key] = "";
 }
 
-const setImp = (el, prop, val) => el.style.setProperty(prop, val, "important");
-
 function restoreAll() {
-  document.querySelectorAll(`[data-${MARK}]`).forEach((el) => {
-    try {
-      JSON.parse(el.dataset[MARK]).forEach(([v, pr], i) => {
-        v ? el.style.setProperty(PROPS[i], v, pr) : el.style.removeProperty(PROPS[i]);
-      });
-    } catch {}
-    delete el.dataset[MARK];
-    delete el.dataset.aibgGlass;
+  const selector = MARKS.map((k) => `[${toAttr(k)}]`).join(",");
+  document.querySelectorAll(selector).forEach((el) => {
+    MARKS.forEach((k) => delete el.dataset[k]);
   });
-  document.querySelectorAll("[data-aibg-pseudo]").forEach((el) => delete el.dataset[PSEUDO]);
   seen = new WeakSet();
 }
 
@@ -174,6 +169,21 @@ function updateLayerAndStyle() {
       backdrop-filter: none !important;
       -webkit-backdrop-filter: none !important;
     }
+    /* Tagged elements. Attributes are repeated to outrank the sites' own !important utility classes. */
+    html [data-aibg][data-aibg] {
+      background-color: transparent !important;
+      backdrop-filter: none !important;
+      -webkit-backdrop-filter: none !important;
+    }
+    html [data-aibg-grad][data-aibg-grad] { background-image: none !important; }
+    html [data-aibg-border][data-aibg-border] { border-color: ${FAINT_BORDER} !important; }
+    html [data-aibg-shadow][data-aibg-shadow] { box-shadow: none !important; }
+    html [data-aibg-glass][data-aibg-glass][data-aibg-glass] {
+      background-color: var(--aibg-glass-bg) !important;
+      backdrop-filter: var(--aibg-glass-blur) !important;
+      -webkit-backdrop-filter: var(--aibg-glass-blur) !important;
+      border-color: rgba(128,128,128,0.18) !important;
+    }
   `;
 }
 
@@ -193,16 +203,12 @@ function isPinned(el) {
 }
 
 function clearSurface(el, cs) {
-  remember(el);
-  setImp(el, "background-color", "transparent");
-  if (cs.backgroundImage.includes("gradient")) setImp(el, "background-image", "none");
-  setImp(el, "backdrop-filter", "none");
-  setImp(el, "-webkit-backdrop-filter", "none");
+  tag(el, "aibg");
+  if (cs.backgroundImage.includes("gradient")) tag(el, "aibgGrad");
 }
 
 function fadeBorders(el, cs) {
-  remember(el);
-  if (hasBorder(cs)) setImp(el, "border-color", FAINT_BORDER);
+  if (hasBorder(cs)) tag(el, "aibgBorder");
   // Lines drawn with box-shadow: hard shadows (blur = 0) or inset shadows
   if (cs.boxShadow && cs.boxShadow !== "none") {
     const shadows = cs.boxShadow.split(/,(?![^(]*\))/);
@@ -211,7 +217,7 @@ function fadeBorders(el, cs) {
       const px = s.match(/-?[\d.]+px/g) || [];
       return px.length >= 3 && parseFloat(px[2]) === 0;
     });
-    if (lineLike) setImp(el, "box-shadow", "none");
+    if (lineLike) tag(el, "aibgShadow");
   }
 }
 
@@ -229,7 +235,7 @@ function scan() {
 
   for (let i = 0; i < all.length; i++) {
     const el = all[i];
-    if (seen.has(el) || el.id === LAYER_ID || el.dataset.aibgGlass || SKIP_TAGS.has(el.tagName.toUpperCase())) continue;
+    if (seen.has(el) || el.id === LAYER_ID || el.dataset.aibgGlass !== undefined || SKIP_TAGS.has(el.tagName.toUpperCase())) continue;
     const w = el.offsetWidth, h = el.offsetHeight;
     // Hidden elements are not marked as seen, so they get checked once they appear
     if (!w || !h) continue;
@@ -253,7 +259,7 @@ function scan() {
 
     // Backgrounds painted by ::before / ::after (often a dark gradient at the bottom)
     if (wide && (pseudoPaints(el, "::before") || pseudoPaints(el, "::after"))) {
-      el.dataset[PSEUDO] = "1";
+      tag(el, "aibgPseudo");
     }
 
     if (!paints(cs)) continue;
@@ -276,15 +282,10 @@ function applyGlass(vw) {
   document.querySelectorAll(EDITABLE).forEach((ed) => {
     if (ed.closest(SKIP_INSIDE)) return;
     for (let n = ed.parentElement, d = 0; n && n !== document.body && d < 10; n = n.parentElement, d++) {
-      if (n.dataset.aibgGlass) return;
+      if (n.dataset.aibgGlass !== undefined) return;
       const cs = getComputedStyle(n);
       if (parseFloat(cs.borderTopLeftRadius) >= 8 && n.offsetWidth >= vw * 0.3) {
-        remember(n);
-        n.dataset.aibgGlass = "1";
-        setImp(n, "background-color", "var(--aibg-glass-bg)");
-        setImp(n, "backdrop-filter", "var(--aibg-glass-blur)");
-        setImp(n, "-webkit-backdrop-filter", "var(--aibg-glass-blur)");
-        setImp(n, "border-color", "rgba(128,128,128,0.18)");
+        tag(n, "aibgGlass");
         return;
       }
     }
@@ -334,6 +335,11 @@ new MutationObserver(() => {
 }).observe(document.documentElement, { childList: true, subtree: true });
 
 window.addEventListener("resize", fullRescan);
+
+// Panels that slide or fade in (e.g. a sidebar opening) may be too small to qualify on the
+// first scan; check again as soon as their animation ends instead of waiting for the interval
+document.addEventListener("transitionend", () => { if (active) fullRescan(); }, true);
+document.addEventListener("animationend", () => { if (active) fullRescan(); }, true);
 
 // Existing nodes can change class without being replaced => periodically rescan everything
 setInterval(() => { if (active) fullRescan(); }, 4000);
